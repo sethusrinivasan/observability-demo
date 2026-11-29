@@ -181,6 +181,8 @@ resource "aws_lambda_function" "canary" {
       POSTGRES_DB                       = var.aurora_db_name
       POSTGRES_USER                     = var.aurora_db_user
       POSTGRES_PASSWORD                 = var.aurora_db_password
+      FRUGAL_LAKEHOUSE_MODE             = "1"
+      MAX_DB_CONNECTIONS                = "0"
       APPLICATION_NAME                  = "observability-canary-dashboard"
       C_APP_BASE_URL                    = aws_lambda_function_url.apps_url["c"].function_url
       RUST_APP_BASE_URL                 = aws_lambda_function_url.apps_url["rust"].function_url
