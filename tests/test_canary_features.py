@@ -109,12 +109,17 @@ def test_dashboard_html_elements_and_features():
     assert 'rel="noopener noreferrer"' in html
     assert 'title="Open' in html
 
-    # Issue #59: Chart X-axis time ticks and full date/time hover tooltips
+    # Issue #59: Chart X-axis time ticks, full date/time hover tooltips, and Past Week filter
     assert 'id="chart-tz-indicator"' in html
     assert 'const xTicks = 4;' in html
     assert 'padBottom = 26;' in html
     assert 'fullTimeStr' in html
     assert 'chart-tooltip' in html
+    assert "setTimeRange('7d', this)" in html
+    assert 'Past Week' in html
+    assert 'rangeStart: payload.start_time' in html
+    assert 'maxGap' in html
+    assert 'segments' in html
 
 
 

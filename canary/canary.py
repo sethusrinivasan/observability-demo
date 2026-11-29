@@ -4269,62 +4269,138 @@ class CanaryState:
             pts_p99 = []
             pts_p100 = []
 
-            start_bucket = int(start_ts // 5) * 5
-            end_bucket = int(now // 5) * 5
+            # Only process actual buckets within requested range that exist in memory
+            relevant_bucket_keys = sorted([k for k in self.ts_buckets if k >= start_ts])
 
-            for b_ts in range(start_bucket, end_bucket + 1, 5):
-                b = self.ts_buckets.get(b_ts)
-                if not b:
-                    pts_throughput.append({"t": b_ts, "v": 0.0})
-                    pts_errors.append({"t": b_ts, "v": 0.0})
-                    pts_availability.append({"t": b_ts, "v": 100.0})
-                    pts_latency.append({"t": b_ts, "v": 0.0})
-                    pts_p50.append({"t": b_ts, "v": 0.0})
-                    pts_p90.append({"t": b_ts, "v": 0.0})
-                    pts_p95.append({"t": b_ts, "v": 0.0})
-                    pts_p99.append({"t": b_ts, "v": 0.0})
-                    pts_p100.append({"t": b_ts, "v": 0.0})
-                    continue
+            if not relevant_bucket_keys:
+                return {
+                    "throughput": [],
+                    "errors": [],
+                    "availability": [],
+                    "latency_ms": [],
+                    "latency_p50": [],
+                    "latency_p90": [],
+                    "latency_p95": [],
+                    "latency_p99": [],
+                    "latency_p100": []
+                }
 
-                if service in ("python", "java", "rust", "node", "go", "dotnet", "c", "php"):
-                    ba = b["apps"].get(service, {"t": 0, "s": 0, "e": 0, "ds": 0.0, "durs": []})
-                    tot = ba["t"]
-                    succ = ba["s"]
-                    err = ba["e"]
-                    dur_s = ba["ds"]
-                    durs = ba.get("durs", [])
-                else:
-                    tot = b["total"]
-                    succ = b["success"]
-                    err = b["error"]
-                    dur_s = b["dur_sum"]
-                    durs = b.get("durs", [])
+            # Select grouping step based on requested duration to prevent memory bloat
+            step_sec = 5
+            if seconds > 86400 * 7:     # 30d
+                step_sec = 7200         # 2 hours
+            elif seconds > 86400:       # 7d
+                step_sec = 1800         # 30 minutes
+            elif seconds > 21600:       # 1d
+                step_sec = 600          # 10 minutes
+            elif seconds > 3600:        # 6h
+                step_sec = 120          # 2 minutes
+            elif seconds > 1800:        # 1h
+                step_sec = 30           # 30 seconds
+            elif seconds > 300:         # 30m
+                step_sec = 10           # 10 seconds
 
-                tps = round(tot / 5.0, 2)
-                err_rate = round(err / 5.0, 2)
-                avail = round((succ / tot * 100.0), 2) if tot > 0 else 100.0
-                avg_l = round((dur_s / tot * 1000.0), 1) if tot > 0 else 0.0
+            if step_sec == 5:
+                for b_ts in relevant_bucket_keys:
+                    b = self.ts_buckets[b_ts]
+                    if service in ("python", "java", "rust", "node", "go", "dotnet", "c", "php"):
+                        ba = b["apps"].get(service, {"t": 0, "s": 0, "e": 0, "ds": 0.0, "durs": []})
+                        tot = ba["t"]
+                        succ = ba["s"]
+                        err = ba["e"]
+                        dur_s = ba["ds"]
+                        durs = ba.get("durs", [])
+                    else:
+                        tot = b["total"]
+                        succ = b["success"]
+                        err = b["error"]
+                        dur_s = b["dur_sum"]
+                        durs = b.get("durs", [])
 
-                if durs:
-                    s_durs = sorted(durs)
-                    n_d = len(s_durs)
-                    p50_v = round(s_durs[int(n_d * 0.50)], 1)
-                    p90_v = round(s_durs[min(n_d - 1, int(n_d * 0.90))], 1)
-                    p95_v = round(s_durs[min(n_d - 1, int(n_d * 0.95))], 1)
-                    p99_v = round(s_durs[min(n_d - 1, int(n_d * 0.99))], 1)
-                    p100_v = round(s_durs[-1], 1)
-                else:
-                    p50_v = p90_v = p95_v = p99_v = p100_v = avg_l
+                    if tot == 0:
+                        continue
 
-                pts_throughput.append({"t": b_ts, "v": tps})
-                pts_errors.append({"t": b_ts, "v": err_rate})
-                pts_availability.append({"t": b_ts, "v": avail})
-                pts_latency.append({"t": b_ts, "v": avg_l})
-                pts_p50.append({"t": b_ts, "v": p50_v})
-                pts_p90.append({"t": b_ts, "v": p90_v})
-                pts_p95.append({"t": b_ts, "v": p95_v})
-                pts_p99.append({"t": b_ts, "v": p99_v})
-                pts_p100.append({"t": b_ts, "v": p100_v})
+                    tps = round(tot / 5.0, 2)
+                    err_rate = round(err / 5.0, 2)
+                    avail = round((succ / tot * 100.0), 2)
+                    avg_l = round((dur_s / tot * 1000.0), 1)
+
+                    if durs:
+                        s_durs = sorted(durs)
+                        n_d = len(s_durs)
+                        p50_v = round(s_durs[int(n_d * 0.50)], 1)
+                        p90_v = round(s_durs[min(n_d - 1, int(n_d * 0.90))], 1)
+                        p95_v = round(s_durs[min(n_d - 1, int(n_d * 0.95))], 1)
+                        p99_v = round(s_durs[min(n_d - 1, int(n_d * 0.99))], 1)
+                        p100_v = round(s_durs[-1], 1)
+                    else:
+                        p50_v = p90_v = p95_v = p99_v = p100_v = avg_l
+
+                    pts_throughput.append({"t": b_ts, "v": tps})
+                    pts_errors.append({"t": b_ts, "v": err_rate})
+                    pts_availability.append({"t": b_ts, "v": avail})
+                    pts_latency.append({"t": b_ts, "v": avg_l})
+                    pts_p50.append({"t": b_ts, "v": p50_v})
+                    pts_p90.append({"t": b_ts, "v": p90_v})
+                    pts_p95.append({"t": b_ts, "v": p95_v})
+                    pts_p99.append({"t": b_ts, "v": p99_v})
+                    pts_p100.append({"t": b_ts, "v": p100_v})
+            else:
+                grouped = {}
+                for b_ts in relevant_bucket_keys:
+                    g_key = (b_ts // step_sec) * step_sec
+                    if g_key not in grouped:
+                        grouped[g_key] = {"tot": 0, "succ": 0, "err": 0, "dur_s": 0.0, "durs": []}
+                    b = self.ts_buckets[b_ts]
+                    if service in ("python", "java", "rust", "node", "go", "dotnet", "c", "php"):
+                        ba = b["apps"].get(service, {"t": 0, "s": 0, "e": 0, "ds": 0.0, "durs": []})
+                        grouped[g_key]["tot"] += ba["t"]
+                        grouped[g_key]["succ"] += ba["s"]
+                        grouped[g_key]["err"] += ba["e"]
+                        grouped[g_key]["dur_s"] += ba["ds"]
+                        grouped[g_key]["durs"].extend(ba.get("durs", []))
+                    else:
+                        grouped[g_key]["tot"] += b["total"]
+                        grouped[g_key]["succ"] += b["success"]
+                        grouped[g_key]["err"] += b["error"]
+                        grouped[g_key]["dur_s"] += b["dur_sum"]
+                        grouped[g_key]["durs"].extend(b.get("durs", []))
+
+                for g_ts in sorted(grouped.keys()):
+                    g = grouped[g_ts]
+                    tot = g["tot"]
+                    if tot == 0:
+                        continue
+                    succ = g["succ"]
+                    err = g["err"]
+                    dur_s = g["dur_s"]
+                    durs = g["durs"]
+
+                    tps = round(tot / float(step_sec), 2)
+                    err_rate = round(err / float(step_sec), 2)
+                    avail = round((succ / tot * 100.0), 2)
+                    avg_l = round((dur_s / tot * 1000.0), 1)
+
+                    if durs:
+                        s_durs = sorted(durs)
+                        n_d = len(s_durs)
+                        p50_v = round(s_durs[int(n_d * 0.50)], 1)
+                        p90_v = round(s_durs[min(n_d - 1, int(n_d * 0.90))], 1)
+                        p95_v = round(s_durs[min(n_d - 1, int(n_d * 0.95))], 1)
+                        p99_v = round(s_durs[min(n_d - 1, int(n_d * 0.99))], 1)
+                        p100_v = round(s_durs[-1], 1)
+                    else:
+                        p50_v = p90_v = p95_v = p99_v = p100_v = avg_l
+
+                    pts_throughput.append({"t": g_ts, "v": tps})
+                    pts_errors.append({"t": g_ts, "v": err_rate})
+                    pts_availability.append({"t": g_ts, "v": avail})
+                    pts_latency.append({"t": g_ts, "v": avg_l})
+                    pts_p50.append({"t": g_ts, "v": p50_v})
+                    pts_p90.append({"t": g_ts, "v": p90_v})
+                    pts_p95.append({"t": g_ts, "v": p95_v})
+                    pts_p99.append({"t": g_ts, "v": p99_v})
+                    pts_p100.append({"t": g_ts, "v": p100_v})
 
             return {
                 "throughput": pts_throughput,
@@ -4406,6 +4482,8 @@ def query_trend_metrics(range_str: str = "5m", service: str = "all") -> dict:
         "6h":  {"seconds": 21600,   "step": "2m",   "rate_win": "5m"},
         "1d":  {"seconds": 86400,   "step": "10m",  "rate_win": "15m"},
         "24h": {"seconds": 86400,   "step": "10m",  "rate_win": "15m"},
+        "7d":  {"seconds": 604800,  "step": "30m",  "rate_win": "2h"},
+        "1w":  {"seconds": 604800,  "step": "30m",  "rate_win": "2h"},
         "30d": {"seconds": 2592000, "step": "2h",   "rate_win": "6h"},
         "1mo": {"seconds": 2592000, "step": "2h",   "rate_win": "6h"}
     }
@@ -6392,6 +6470,7 @@ def render_dashboard_html() -> str:
             <button class="filter-btn" onclick="setTimeRange('1h', this)">1 Hour</button>
             <button class="filter-btn" onclick="setTimeRange('6h', this)">6 Hours</button>
             <button class="filter-btn" onclick="setTimeRange('1d', this)">Past Day</button>
+            <button class="filter-btn" onclick="setTimeRange('7d', this)">Past Week</button>
             <button class="filter-btn" onclick="setTimeRange('30d', this)">Past Month</button>
           </div>
           <div class="btn-group">
@@ -10595,8 +10674,8 @@ def render_dashboard_html() -> str:
       const plotW = w - padLeft - padRight;
       const plotH = h - padTop - padBottom;
 
-      const tMin = series[0].t;
-      const tMax = series[series.length - 1].t;
+      const tMin = (options.rangeStart !== undefined) ? options.rangeStart : series[0].t;
+      const tMax = (options.rangeEnd !== undefined) ? options.rangeEnd : series[series.length - 1].t;
       const tSpan = Math.max(1, tMax - tMin);
 
       let vMin = (options.yMin !== undefined) ? options.yMin : Math.min(...series.map(p => p.v));
@@ -10663,17 +10742,31 @@ def render_dashboard_html() -> str:
         // Time format based on total span duration
         const dt = new Date(tickT * 1000);
         let timeLbl = '';
-        if (tSpan > 86400) {{
+        if (tSpan >= 86400 * 14) {{
+          // Past Month (30d): Clearly show Month & Day (e.g. "Nov 01", "Nov 08", "Nov 15")
+          const mo = dt.toLocaleDateString(undefined, {{ month: 'short' }});
+          const da = String(dt.getDate()).padStart(2, '0');
+          timeLbl = `${{mo}} ${{da}}`;
+        }} else if (tSpan >= 86400 * 2) {{
+          // Past Week (7d): Clearly show Weekday & Date (e.g. "Sun 11/22", "Tue 11/24")
+          const wd = dt.toLocaleDateString(undefined, {{ weekday: 'short' }});
+          const mo = dt.getMonth() + 1;
+          const da = dt.getDate();
+          timeLbl = `${{wd}} ${{mo}}/${{da}}`;
+        }} else if (tSpan > 86400) {{
+          // Past Day (24h): Show Date & Hour (e.g. "11/28 06:00")
           const mo = dt.getMonth() + 1;
           const da = dt.getDate();
           const hr = String(dt.getHours()).padStart(2, '0');
           const mn = String(dt.getMinutes()).padStart(2, '0');
           timeLbl = `${{mo}}/${{da}} ${{hr}}:${{mn}}`;
         }} else if (tSpan > 3600) {{
+          // Multi-hour (6h, 1h): Show Hour:Minute (e.g. "18:00", "20:00")
           const hr = String(dt.getHours()).padStart(2, '0');
           const mn = String(dt.getMinutes()).padStart(2, '0');
           timeLbl = `${{hr}}:${{mn}}`;
         }} else {{
+          // Short window (5m, 30m): Show Hour:Minute:Second or Hour:Minute
           const hr = String(dt.getHours()).padStart(2, '0');
           const mn = String(dt.getMinutes()).padStart(2, '0');
           const sc = String(dt.getSeconds()).padStart(2, '0');
@@ -10721,32 +10814,74 @@ def render_dashboard_html() -> str:
         }}
       }}
 
-      // Area gradient
+      // Segment series by gap threshold to leave visible gaps where data is missing
+      let maxGap = 60;
+      if (tSpan >= 86400 * 14) {{
+        maxGap = 86400; // 1 day gap for 30d
+      }} else if (tSpan >= 86400 * 2) {{
+        maxGap = 14400; // 4 hours gap for 7d
+      }} else if (tSpan > 86400) {{
+        maxGap = 3600;  // 1 hour gap for 1d
+      }} else if (tSpan > 3600) {{
+        maxGap = 600;   // 10 minutes gap for 6h
+      }} else {{
+        maxGap = 45;    // 45 seconds gap for 5m-30m
+      }}
+
+      const segments = [];
+      let currentSeg = [series[0]];
+      for (let i = 1; i < series.length; i++) {{
+        if ((series[i].t - series[i-1].t) > maxGap) {{
+          segments.push(currentSeg);
+          currentSeg = [series[i]];
+        }} else {{
+          currentSeg.push(series[i]);
+        }}
+      }}
+      if (currentSeg.length > 0) {{
+        segments.push(currentSeg);
+      }}
+
+      // Area gradient per segment (creates clean gaps between disjoint data periods)
       const grad = ctx.createLinearGradient(0, padTop, 0, padTop + plotH);
       grad.addColorStop(0, options.fillColor || 'rgba(56, 189, 248, 0.25)');
       grad.addColorStop(1, 'rgba(56, 189, 248, 0.0)');
-
-      ctx.beginPath();
-      ctx.moveTo(getX(series[0].t), getY(series[0].v));
-      for (let i = 1; i < series.length; i++) {{
-        ctx.lineTo(getX(series[i].t), getY(series[i].v));
-      }}
-      ctx.lineTo(getX(series[series.length - 1].t), padTop + plotH);
-      ctx.lineTo(getX(series[0].t), padTop + plotH);
-      ctx.closePath();
       ctx.fillStyle = grad;
-      ctx.fill();
 
-      // Line plot
-      ctx.beginPath();
+      for (const seg of segments) {{
+        if (seg.length === 0) continue;
+        ctx.beginPath();
+        ctx.moveTo(getX(seg[0].t), getY(seg[0].v));
+        for (let i = 1; i < seg.length; i++) {{
+          ctx.lineTo(getX(seg[i].t), getY(seg[i].v));
+        }}
+        ctx.lineTo(getX(seg[seg.length - 1].t), padTop + plotH);
+        ctx.lineTo(getX(seg[0].t), padTop + plotH);
+        ctx.closePath();
+        ctx.fill();
+      }}
+
+      // Line plot per segment (leaves visible gap where data is missing)
       ctx.strokeStyle = options.strokeColor || '#38bdf8';
       ctx.lineWidth = 2.0;
       ctx.lineJoin = 'round';
-      ctx.moveTo(getX(series[0].t), getY(series[0].v));
-      for (let i = 1; i < series.length; i++) {{
-        ctx.lineTo(getX(series[i].t), getY(series[i].v));
+
+      for (const seg of segments) {{
+        if (seg.length === 0) continue;
+        ctx.beginPath();
+        ctx.moveTo(getX(seg[0].t), getY(seg[0].v));
+        for (let i = 1; i < seg.length; i++) {{
+          ctx.lineTo(getX(seg[i].t), getY(seg[i].v));
+        }}
+        ctx.stroke();
+
+        if (seg.length === 1) {{
+          ctx.fillStyle = options.strokeColor || '#38bdf8';
+          ctx.beginPath();
+          ctx.arc(getX(seg[0].t), getY(seg[0].v), 3, 0, Math.PI * 2);
+          ctx.fill();
+        }}
       }}
-      ctx.stroke();
 
       // Deploy and restart markers
       const markers = options.markers || [];
@@ -10788,6 +10923,13 @@ def render_dashboard_html() -> str:
           if (dist < minDist) {{ minDist = dist; closest = pt; }}
         }}
 
+        // If hovering over a gap with no nearby data point, hide the tooltip
+        const closestX = getX(closest.t);
+        if (Math.abs(mx - closestX) > 35) {{
+          hideTooltip();
+          return;
+        }}
+
         let faultEvent = null;
         if (faultEvents) {{
           for (const f of faultEvents) {{
@@ -10818,10 +10960,11 @@ def render_dashboard_html() -> str:
     const tooltipEl = document.getElementById('chart-tooltip');
     function showTooltip(pageX, pageY, pt, options, faultEvent, markerEvent) {{
       const d = new Date(pt.t * 1000);
+      const weekday = d.toLocaleDateString(undefined, {{ weekday: 'short' }});
       const dateStr = d.toLocaleDateString(undefined, {{ month: 'short', day: 'numeric', year: 'numeric' }});
       const timeStr = d.toLocaleTimeString([], {{ hour: '2-digit', minute: '2-digit', second: '2-digit' }});
       const tzName = (Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local');
-      const fullTimeStr = `${{dateStr}} · ${{timeStr}} (${{tzName}})`;
+      const fullTimeStr = `${{weekday}}, ${{dateStr}} · ${{timeStr}} (${{tzName}})`;
       const metricLabel = options.metricLabel ? ` &bull; ${{options.metricLabel}}` : '';
       let html = `<div style="color:var(--muted); font-size:0.7rem; margin-bottom:2px;">📅 ${{fullTimeStr}}${{metricLabel}}</div>
         <div style="font-weight:700; font-size:0.88rem; color:${{options.strokeColor}};">${{pt.v}} ${{options.unit || ''}}</div>`;
@@ -10849,6 +10992,13 @@ def render_dashboard_html() -> str:
       const faults = payload.fault_events || [];
       const markers = payload.deploy_markers || [];
 
+      const baseOptions = {{
+        rangeStart: payload.start_time,
+        rangeEnd: payload.end_time,
+        rangeStr: payload.range,
+        markers: markers
+      }};
+
       // 1. Availability Chart
       const availPts = m.availability || [];
       if (availPts.length) {{
@@ -10856,30 +11006,28 @@ def render_dashboard_html() -> str:
         document.getElementById('cur-avail').innerText = lastV + '%';
         document.getElementById('cur-avail').style.color = (lastV >= 99) ? '#10b981' : ((lastV >= 95) ? '#f59e0b' : '#ef4444');
       }}
-      drawLineChart('chart-avail', availPts, faults, {{
-        yMin: Math.min(85, Math.min(...availPts.map(p => p.v), 100)),
+      drawLineChart('chart-avail', availPts, faults, Object.assign({{}}, baseOptions, {{
+        yMin: Math.min(85, Math.min(...(availPts.length ? availPts.map(p => p.v) : [100]), 100)),
         yMax: 100,
         threshold: 99.0,
         strokeColor: '#10b981',
         fillColor: 'rgba(16, 185, 129, 0.2)',
         unit: '%',
-        formatY: (v) => v.toFixed(0) + '%',
-        markers: markers
-      }});
+        formatY: (v) => v.toFixed(0) + '%'
+      }}));
 
       // 2. Error Rate Chart
       const errPts = m.errors || [];
       if (errPts.length) {{
         document.getElementById('cur-errors').innerText = errPts[errPts.length - 1].v + ' err/s';
       }}
-      drawLineChart('chart-errors', errPts, faults, {{
+      drawLineChart('chart-errors', errPts, faults, Object.assign({{}}, baseOptions, {{
         yMin: 0,
         strokeColor: '#ef4444',
         fillColor: 'rgba(239, 68, 68, 0.2)',
         unit: 'err/s',
-        formatY: (v) => v.toFixed(1),
-        markers: markers
-      }});
+        formatY: (v) => v.toFixed(1)
+      }}));
 
       // 3. Latency Chart (Selected Percentile: p50, p90, p95, p99, p100)
       const pKey = `latency_${{currentLatencyPercentile}}`;
@@ -10888,29 +11036,27 @@ def render_dashboard_html() -> str:
       if (latPts.length) {{
         document.getElementById('cur-lat').innerText = latPts[latPts.length - 1].v + ' ms';
       }}
-      drawLineChart('chart-latency', latPts, faults, {{
+      drawLineChart('chart-latency', latPts, faults, Object.assign({{}}, baseOptions, {{
         yMin: 0,
         strokeColor: '#38bdf8',
         fillColor: 'rgba(56, 189, 248, 0.2)',
         unit: 'ms',
         metricLabel: `${{pLabel}} Latency`,
-        formatY: (v) => v.toFixed(0) + 'ms',
-        markers: markers
-      }});
+        formatY: (v) => v.toFixed(0) + 'ms'
+      }}));
 
       // 4. Throughput Chart
       const tpsPts = m.throughput || [];
       if (tpsPts.length) {{
         document.getElementById('cur-tps').innerText = tpsPts[tpsPts.length - 1].v + ' req/s';
       }}
-      drawLineChart('chart-tps', tpsPts, faults, {{
+      drawLineChart('chart-tps', tpsPts, faults, Object.assign({{}}, baseOptions, {{
         yMin: 0,
         strokeColor: '#a855f7',
         fillColor: 'rgba(168, 85, 247, 0.2)',
         unit: 'req/s',
-        formatY: (v) => v.toFixed(1),
-        markers: markers
-      }});
+        formatY: (v) => v.toFixed(1)
+      }}));
     }}
 
     window.addEventListener('resize', () => {{
