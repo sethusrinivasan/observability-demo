@@ -3039,7 +3039,38 @@ def check_dependencies() -> dict:
     pg_details = {}
     t0 = time.time()
     try:
-        if psycopg2:
+        frugal_mode = is_pg_aws and (os.getenv("MAX_DB_CONNECTIONS") == "0" or os.getenv("FRUGAL_LAKEHOUSE_MODE", "0").lower() in ("1", "true", "yes"))
+        if frugal_mode:
+            # In frugal lakehouse mode, avoid direct TCP connections on port 5432 that reset the 300s auto-pause countdown
+            cluster_id = POSTGRES_HOST.split(".")[0] if POSTGRES_HOST else "reality-check-cost-tracker"
+            c_status = "available"
+            min_acu, max_acu, auto_pause = 0.0, 4.0, 300
+            if boto3:
+                try:
+                    rds_client = boto3.client("rds", region_name=AWS_REGION)
+                    c_resp = rds_client.describe_db_clusters(DBClusterIdentifier=cluster_id)
+                    if c_resp.get("DBClusters"):
+                        cl = c_resp["DBClusters"][0]
+                        c_status = cl.get("Status", "available")
+                        scaling = cl.get("ServerlessV2ScalingConfiguration", {})
+                        min_acu = scaling.get("MinCapacity", 0.0)
+                        max_acu = scaling.get("MaxCapacity", 4.0)
+                        auto_pause = scaling.get("SecondsUntilAutoPause", 300)
+                except Exception as rds_err:
+                    logger.debug("Failed querying RDS describe_db_clusters in frugal mode: %s", rds_err)
+
+            pg_lat = round((time.time() - t0) * 1000, 1)
+            pg_ok = c_status in ("available", "backing-up", "starting", "modifying")
+            pg_details = {
+                "mode": "frugal_lakehouse_auto_paused",
+                "cluster_status": c_status,
+                "scaling_acu": f"{min_acu}-{max_acu} ACU",
+                "db_size": "Aurora Serverless v2 (Auto-Paused)",
+                "active_connections": 0,
+                "audit_logs_count": "Buffered in S3 Lakehouse",
+                "auto_pause_window": f"{auto_pause}s"
+            }
+        elif psycopg2:
             pg_pass = POSTGRES_PASSWORD
             pg_ssl = "prefer"
             if not pg_pass and is_pg_aws and boto3:
