@@ -6382,6 +6382,7 @@ def render_dashboard_html() -> str:
         <div class="section-title">
           <span>📈 Metric Trend Graphs</span>
           <span style="font-size:0.75rem; color:var(--muted); font-weight:normal;">(Availability, Errors, Latency, Throughput) · dashed lines mark deploys and container restarts</span>
+          <span id="chart-tz-indicator" style="font-size:0.7rem; background:#1e293b; color:#38bdf8; padding:2px 8px; border-radius:4px; font-weight:600; border:1px solid #334155; margin-left:6px;" title="X-axis timestamps format in your local browser timezone">🕒 Time: Local</span>
         </div>
         <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
           <div class="btn-group">
@@ -10587,10 +10588,10 @@ def render_dashboard_html() -> str:
         return;
       }}
 
-      const padLeft = 42;
-      const padRight = 12;
+      const padLeft = 44;
+      const padRight = 18;
       const padTop = 12;
-      const padBottom = 22;
+      const padBottom = 26;
       const plotW = w - padLeft - padRight;
       const plotH = h - padTop - padBottom;
 
@@ -10606,7 +10607,7 @@ def render_dashboard_html() -> str:
       function getX(t) {{ return padLeft + ((t - tMin) / tSpan) * plotW; }}
       function getY(v) {{ return padTop + plotH - ((v - vMin) / vSpan) * plotH; }}
 
-      // Grid lines
+      // Y-axis grid lines and labels
       ctx.strokeStyle = '#1e293b';
       ctx.lineWidth = 1;
       ctx.fillStyle = '#64748b';
@@ -10623,6 +10624,72 @@ def render_dashboard_html() -> str:
         ctx.stroke();
         const lbl = options.formatY ? options.formatY(val) : val.toFixed(1);
         ctx.fillText(lbl, padLeft - 6, y + 3);
+      }}
+
+      // X-axis baseline & Time ticks
+      ctx.strokeStyle = '#334155';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(padLeft, padTop + plotH);
+      ctx.lineTo(w - padRight, padTop + plotH);
+      ctx.stroke();
+
+      const xTicks = 4;
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '9px monospace';
+
+      for (let i = 0; i <= xTicks; i++) {{
+        const tickT = tMin + (tSpan / xTicks) * i;
+        const x = getX(tickT);
+
+        // Subtle vertical grid line (for internal ticks)
+        if (i > 0 && i < xTicks) {{
+          ctx.strokeStyle = '#1e293b';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(x, padTop);
+          ctx.lineTo(x, padTop + plotH);
+          ctx.stroke();
+        }}
+
+        // Small tick mark protruding below X-axis
+        ctx.strokeStyle = '#475569';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(x, padTop + plotH);
+        ctx.lineTo(x, padTop + plotH + 4);
+        ctx.stroke();
+
+        // Time format based on total span duration
+        const dt = new Date(tickT * 1000);
+        let timeLbl = '';
+        if (tSpan > 86400) {{
+          const mo = dt.getMonth() + 1;
+          const da = dt.getDate();
+          const hr = String(dt.getHours()).padStart(2, '0');
+          const mn = String(dt.getMinutes()).padStart(2, '0');
+          timeLbl = `${{mo}}/${{da}} ${{hr}}:${{mn}}`;
+        }} else if (tSpan > 3600) {{
+          const hr = String(dt.getHours()).padStart(2, '0');
+          const mn = String(dt.getMinutes()).padStart(2, '0');
+          timeLbl = `${{hr}}:${{mn}}`;
+        }} else {{
+          const hr = String(dt.getHours()).padStart(2, '0');
+          const mn = String(dt.getMinutes()).padStart(2, '0');
+          const sc = String(dt.getSeconds()).padStart(2, '0');
+          timeLbl = (tSpan <= 300) ? `${{hr}}:${{mn}}:${{sc}}` : `${{hr}}:${{mn}}`;
+        }}
+
+        if (i === 0) {{
+          ctx.textAlign = 'left';
+          ctx.fillText(timeLbl, padLeft, padTop + plotH + 16);
+        }} else if (i === xTicks) {{
+          ctx.textAlign = 'right';
+          ctx.fillText(timeLbl, w - padRight, padTop + plotH + 16);
+        }} else {{
+          ctx.textAlign = 'center';
+          ctx.fillText(timeLbl, x, padTop + plotH + 16);
+        }}
       }}
 
       // Fault Event Shading Bands
@@ -10750,9 +10817,13 @@ def render_dashboard_html() -> str:
 
     const tooltipEl = document.getElementById('chart-tooltip');
     function showTooltip(pageX, pageY, pt, options, faultEvent, markerEvent) {{
-      const timeStr = new Date(pt.t * 1000).toLocaleTimeString();
+      const d = new Date(pt.t * 1000);
+      const dateStr = d.toLocaleDateString(undefined, {{ month: 'short', day: 'numeric', year: 'numeric' }});
+      const timeStr = d.toLocaleTimeString([], {{ hour: '2-digit', minute: '2-digit', second: '2-digit' }});
+      const tzName = (Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local');
+      const fullTimeStr = `${{dateStr}} · ${{timeStr}} (${{tzName}})`;
       const metricLabel = options.metricLabel ? ` &bull; ${{options.metricLabel}}` : '';
-      let html = `<div style="color:var(--muted); font-size:0.7rem;">${{timeStr}}${{metricLabel}}</div>
+      let html = `<div style="color:var(--muted); font-size:0.7rem; margin-bottom:2px;">📅 ${{fullTimeStr}}${{metricLabel}}</div>
         <div style="font-weight:700; font-size:0.88rem; color:${{options.strokeColor}};">${{pt.v}} ${{options.unit || ''}}</div>`;
       if (faultEvent) {{
         const tgt = (faultEvent.target || 'all').toLowerCase();
@@ -11093,6 +11164,11 @@ def render_dashboard_html() -> str:
     }}
 
     function init() {{
+      try {{
+        const tzStr = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local';
+        const tzElem = document.getElementById('chart-tz-indicator');
+        if (tzElem) tzElem.innerText = `🕒 Time: ${{tzStr}}`;
+      }} catch (e) {{}}
       loadAuthStatus();
       initSqlEditor();
       fetchStats();
