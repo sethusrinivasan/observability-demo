@@ -96,7 +96,7 @@ class TestLiveShowcase:
         assert resp_bad.status_code == 400
         assert resp_bad.json().get("status") == "error"
 
-        # Valid read query (with retry for serverless DB pause / wake-up)
+        # Valid read query (skip immediately in Frugal Lakehouse Mode to preserve 0.000 ACU)
         resp = None
         for attempt in range(3):
             resp = session.post(
@@ -106,6 +106,13 @@ class TestLiveShowcase:
             )
             if resp.status_code == 200:
                 break
+            body = resp.json() if resp.headers.get("Content-Type", "").startswith("application/json") else {}
+            err_lower = (body.get("error") or "").lower()
+            if body.get("frugal_skipped") or "frugal lakehouse mode" in err_lower or "0.000 acu" in err_lower:
+                pytest.skip(
+                    "Aurora Serverless v2 is protected by Frugal Lakehouse Mode (once-daily 06:15 UTC sync only). "
+                    "Skipping direct Aurora SQL query to preserve 0.000 ACU auto-pause."
+                )
             time.sleep(2)
 
         if resp is not None and resp.status_code != 200:

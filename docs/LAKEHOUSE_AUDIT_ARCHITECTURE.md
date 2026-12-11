@@ -235,3 +235,38 @@ The solution runs identically in the local developer environment:
 - The telemetry receiver uploads to `http://s3-storage:9090` (or local volume `/tmp/telemetry_buffer`).
 - DuckDB queries local files or S3Mock seamlessly, and ingests summaries into local `postgres:5432`.
 - Verification can be executed anytime via `pytest tests/test_audit_ingest.py`.
+
+---
+
+## 11. Once-Daily Aurora Hardening & Cost Tracking Log (2026-12-11)
+
+### Baseline Snapshot (Cloud Frugality Portal — 30-Day Window Ending 2026-12-11)
+| Metric / Tag | Observed Value (Pre-Hardening) | Notes |
+| :--- | :--- | :--- |
+| **Account 30-Day Gross Spend** | **$61.45** ($2.05/day avg) | Budget: $60.00/mo credit cycle; baseline target < $1.00/day |
+| **Amazon RDS (Aurora Serverless v2)** | **$50.31** (**81.9%** of total spend) | `ServerlessV2Usage`: $49.17; `StorageIOUsage`: $1.13; `StorageUsage`: $0.0059 (~$1.73–$2.11/day) |
+| **`Observability-Demo` Tag (30d)** | **$22.81** (37.1% of account) | Canary Lambda previously woke/kept Aurora warm ~1,507+ times/day |
+| **`RealityChecker` Tag (30d)** | **$26.61** (43.3% of account) | Shared cluster (`reality-check-cost-tracker`); must also stay off Aurora outside `06:00–06:35 UTC` |
+
+### Aurora Postgres Daily Touch Count: Before vs. After (`observability-demo`)
+| Code Path / Trigger | Before (Touches/Day) | After (Touches/Day) | Mechanism After Hardening |
+| :--- | :---: | :---: | :--- |
+| EventBridge 1-min canary pulse (`snapshot_query_activity_and_prune`) | **1,440** (every 60s) | **0** | Early return in `FRUGAL_LAKEHOUSE_MODE=1` / `MAX_DB_CONNECTIONS=0` |
+| AST Fingerprint Scheduler (`start_fingerprint_scheduler`, 30m) | **~48** (+ cold starts) | **0** (runtime) | `pg_getter=None` in frugal mode; daily snapshot folded into `06:15 UTC` sync |
+| GitHub Actions `live-verification.yml` (`0 */6 * * *`) | **~16+** (4 runs/day) | **0** | `GET /` auth uses SQLite/memory; `/api/sql/query` returns `frugal_skipped` and test skips |
+| AWS Quotas Scheduler (`start_aws_quotas_scheduler`, 12h + boot) | **2 + cold starts** | **0** (runtime) | Persists `telemetry/quotas/latest.json` & `history.json` to **S3**; daily DB sync folded into `06:15 UTC` |
+| Lambda Cold Start (`ensure_sql_editor_schema` + `init_auth_store`) | **2 × cold starts** | **0** | Skipped in frugal mode; auth/sessions/saved queries use SQLite + memory cache |
+| UI / Error Logs (`log_dashboard_error`, `/api/sql/*`, `/api/aws/quotas*`) | **Variable** | **0** | Circuit-breaker in `_pg_connect()` blocks all runtime calls unless `allow_daily_batch=True` |
+| EventBridge Daily Audit Sync (`06:15 UTC`, `sync_audit_lake_to_postgres`) | **1** | **1** | Single consolidated transaction: S3 Parquet rollups + daily quotas + `pg_stat_statements` |
+| **Total (`observability-demo`)** | **~1,507+ / day** | **1 / day** | **Aurora can auto-pause to `0.000 ACU` ~23.5 hrs/day** *(once `RealityChecker` also stays idle)* |
+
+### Summary of Changes Implemented
+| File | Change | Cost / Reliability Impact |
+| :--- | :--- | :--- |
+| `canary/canary.py` | Added `is_frugal_lakehouse_mode()` and circuit-breaker in `_pg_connect()`; bypassed Postgres in `ensure_sql_editor_schema`, `snapshot_query_activity_and_prune`, `log_dashboard_error`, `_record_sql_audit`, `execute_sql_query`, `list_saved_queries`/`save_saved_query` (SQLite fallback), all auth/session functions (SQLite + memory), and background schedulers. | Eliminates **~1,506+ runtime Aurora connections/day** and prevents resetting the 300s auto-pause timer. |
+| `canary/aws_quotas.py` | Added `_is_frugal_mode()` guard and S3 JSON backing (`telemetry/quotas/latest.json`, `telemetry/quotas/history.json`). | Keeps Service Quotas history across Lambda cold starts in S3 ($0.023/GB-mo) with **0 Aurora touches**. |
+| `canary/sql_ast.py` | Added `_is_frugal_mode()` guard and fixed connection closing in `_fingerprint_scheduler_loop` and `trigger_fingerprint_analysis_now`. | Eliminates 48/day runtime fingerprint DB polls and fixes leaked Postgres connections. |
+| `canary/audit_ingest.py` | Consolidated daily quotas & `pg_stat_statements` fingerprint capture into the single `06:15 UTC` `sync_audit_lake_to_postgres()` run. | Preserves relational reporting in **1 single daily Aurora wake-up**. |
+| `deployment/terraform/iam.tf` | Removed unused `microservice_rds_attach` policy attachment from `microservice_role`. | Enforces least-privilege IAM (0 DB access for the 9 microservices). |
+| `tests/test_live_showcase.py` | Updated `test_live_sql_editor_query_and_guard` to skip cleanly on `frugal_skipped` responses. | Prevents 6-hourly CI verification from retrying/failing under frugal DB protection. |
+| `tests/test_frugal_once_daily_aurora.py` | Added unit tests verifying 0 runtime Aurora connections in frugal mode, S3 quotas roundtrip, and single-connection daily batch consolidation. | Automated regression protection against future Aurora wake-ups. |

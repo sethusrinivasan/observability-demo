@@ -451,6 +451,72 @@ _SCHEDULER_TRIGGER_EVENT = threading.Event()
 _SCHEDULER_STOP_EVENT = threading.Event()
 
 
+def _is_frugal_mode() -> bool:
+    """Return True when runtime Postgres connections should be suppressed in favor of S3."""
+    if os.getenv("MAX_DB_CONNECTIONS") == "0":
+        return True
+    if os.getenv("FRUGAL_LAKEHOUSE_MODE", "0").lower() in ("1", "true", "yes"):
+        return True
+    return False
+
+
+def _get_quotas_s3_client():
+    """Return an S3 client when S3 backing is enabled for quotas in AWS/frugal mode."""
+    bucket = os.getenv("S3_BUCKET_NAME", "").strip()
+    if not boto3 or not bucket:
+        return None, None
+    s3_endpoint = os.getenv("S3_ENDPOINT_URL", "")
+    is_aws = bool(
+        os.getenv("AWS_LAMBDA_FUNCTION_NAME")
+        or os.getenv("AWS_SESSION_TOKEN")
+        or "amazonaws.com" in s3_endpoint
+    )
+    if not (is_aws or _is_frugal_mode()):
+        return None, None
+    kwargs = {"region_name": os.getenv("AWS_REGION", AWS_REGION)}
+    if not is_aws and s3_endpoint:
+        kwargs["endpoint_url"] = s3_endpoint
+        kwargs["aws_access_key_id"] = os.getenv("AWS_ACCESS_KEY_ID", "test")
+        kwargs["aws_secret_access_key"] = os.getenv("AWS_SECRET_ACCESS_KEY", "test")
+    return boto3.client("s3", **kwargs), bucket
+
+
+def _save_quotas_to_s3(quotas: list[dict], snapshots_history: list[dict]) -> None:
+    """Persist latest service quotas and snapshot history to S3 JSON (zero Aurora cost)."""
+    s3, bucket = _get_quotas_s3_client()
+    if not s3 or not bucket:
+        return
+    try:
+        s3.put_object(
+            Bucket=bucket,
+            Key="telemetry/quotas/latest.json",
+            Body=json.dumps(quotas, default=str).encode("utf-8"),
+            ContentType="application/json",
+        )
+        s3.put_object(
+            Bucket=bucket,
+            Key="telemetry/quotas/history.json",
+            Body=json.dumps(snapshots_history[:100], default=str).encode("utf-8"),
+            ContentType="application/json",
+        )
+    except Exception as exc:
+        logger.debug("S3 quotas save skipped: %s", exc)
+
+
+def _load_quotas_from_s3(key: str) -> list[dict] | None:
+    """Load persisted service quotas or history from S3 JSON."""
+    s3, bucket = _get_quotas_s3_client()
+    if not s3 or not bucket:
+        return None
+    try:
+        resp = s3.get_object(Bucket=bucket, Key=key)
+        data = json.loads(resp["Body"].read().decode("utf-8"))
+        return data if isinstance(data, list) else None
+    except Exception as exc:
+        logger.debug("S3 quotas load skipped (%s): %s", key, exc)
+        return None
+
+
 def calculate_utilization(current_usage: float, current_configuration: float) -> tuple[float, str]:
     """Calculate utilization percentage and risk status."""
     limit = max(0.0001, float(current_configuration))
@@ -732,16 +798,19 @@ def capture_service_quotas_snapshot(get_conn_or_conn=None, boto_session=None) ->
         if len(SNAPSHOTS_HISTORY_CACHE) > 100:
             SNAPSHOTS_HISTORY_CACHE = SNAPSHOTS_HISTORY_CACHE[:100]
 
-    # 4. Persist to PostgreSQL / Aurora if connection available
+    # 4. Persist to S3 Lakehouse (if enabled) and PostgreSQL / Aurora (if not suppressed by frugal mode)
+    with _QUOTAS_LOCK:
+        _save_quotas_to_s3(list(LATEST_QUOTAS_CACHE), list(SNAPSHOTS_HISTORY_CACHE))
+
     conn = None
     should_close = False
-    if callable(get_conn_or_conn):
+    if callable(get_conn_or_conn) and not _is_frugal_mode():
         try:
             conn = get_conn_or_conn()
             should_close = True
         except Exception as conn_err:
             logger.debug("Failed acquiring DB connection for quota snapshot: %s", conn_err)
-    elif get_conn_or_conn:
+    elif get_conn_or_conn and not callable(get_conn_or_conn):
         conn = get_conn_or_conn
 
     if conn:
@@ -839,13 +908,13 @@ def adjust_service_quotas_configuration(get_conn_or_conn=None, multiplier: float
 
     conn = None
     should_close = False
-    if callable(get_conn_or_conn):
+    if callable(get_conn_or_conn) and not _is_frugal_mode():
         try:
             conn = get_conn_or_conn()
             should_close = True
         except Exception as conn_err:
             logger.debug("Failed acquiring DB connection for quota adjustment: %s", conn_err)
-    elif get_conn_or_conn:
+    elif get_conn_or_conn and not callable(get_conn_or_conn):
         conn = get_conn_or_conn
 
     for q in quotas:
@@ -891,17 +960,18 @@ def adjust_service_quotas_configuration(get_conn_or_conn=None, multiplier: float
 
     with _QUOTAS_LOCK:
         LATEST_QUOTAS_CACHE = list(quotas)
+        _save_quotas_to_s3(list(LATEST_QUOTAS_CACHE), list(SNAPSHOTS_HISTORY_CACHE))
 
     logger.info("Adjusted configuration for %d quotas (multiplier=%.2f, max_util=%.1f%%)", adjusted_count, multiplier, max_utilization_pct)
     return quotas
 
 
 def get_latest_service_quotas(get_conn_or_conn=None) -> list[dict]:
-    """Retrieve the latest service quotas state from PostgreSQL or memory cache."""
+    """Retrieve the latest service quotas state from PostgreSQL, S3, or memory cache."""
     global LATEST_QUOTAS_CACHE
     conn = None
     should_close = False
-    if callable(get_conn_or_conn):
+    if callable(get_conn_or_conn) and not _is_frugal_mode():
         try:
             conn = get_conn_or_conn(read_only=True)
             should_close = True
@@ -911,7 +981,7 @@ def get_latest_service_quotas(get_conn_or_conn=None) -> list[dict]:
                 should_close = True
             except Exception:
                 conn = None
-    elif get_conn_or_conn:
+    elif get_conn_or_conn and not callable(get_conn_or_conn):
         conn = get_conn_or_conn
 
     if conn:
@@ -954,12 +1024,17 @@ def get_latest_service_quotas(get_conn_or_conn=None) -> list[dict]:
                 except Exception:
                     pass
 
-    # Fallback to in-memory cache or freshly generated default quotas
+    # Fallback to in-memory cache, S3 Lakehouse, or freshly generated default quotas
     with _QUOTAS_LOCK:
         if LATEST_QUOTAS_CACHE:
             return list(LATEST_QUOTAS_CACHE)
 
-    # Initialize cache if empty
+    s3_cached = _load_quotas_from_s3("telemetry/quotas/latest.json")
+    if s3_cached:
+        with _QUOTAS_LOCK:
+            LATEST_QUOTAS_CACHE = list(s3_cached)
+        return s3_cached
+
     fresh = fetch_aws_service_quotas()
     with _QUOTAS_LOCK:
         LATEST_QUOTAS_CACHE = list(fresh)
@@ -967,10 +1042,10 @@ def get_latest_service_quotas(get_conn_or_conn=None) -> list[dict]:
 
 
 def get_recent_snapshots_log(get_conn_or_conn=None, limit: int = 20) -> list[dict]:
-    """Retrieve the recent snapshots log from PostgreSQL or memory cache."""
+    """Retrieve the recent snapshots log from PostgreSQL, S3, or memory cache."""
     conn = None
     should_close = False
-    if callable(get_conn_or_conn):
+    if callable(get_conn_or_conn) and not _is_frugal_mode():
         try:
             conn = get_conn_or_conn(read_only=True)
             should_close = True
@@ -980,7 +1055,7 @@ def get_recent_snapshots_log(get_conn_or_conn=None, limit: int = 20) -> list[dic
                 should_close = True
             except Exception:
                 conn = None
-    elif get_conn_or_conn:
+    elif get_conn_or_conn and not callable(get_conn_or_conn):
         conn = get_conn_or_conn
 
     if conn:
@@ -1023,7 +1098,15 @@ def get_recent_snapshots_log(get_conn_or_conn=None, limit: int = 20) -> list[dic
                     pass
 
     with _QUOTAS_LOCK:
-        return list(SNAPSHOTS_HISTORY_CACHE[:limit])
+        if SNAPSHOTS_HISTORY_CACHE:
+            return list(SNAPSHOTS_HISTORY_CACHE[:limit])
+
+    s3_hist = _load_quotas_from_s3("telemetry/quotas/history.json")
+    if s3_hist:
+        with _QUOTAS_LOCK:
+            SNAPSHOTS_HISTORY_CACHE[:] = list(s3_hist)
+        return list(s3_hist[:limit])
+    return []
 
 
 def get_aws_quotas_scheduler_status() -> dict:

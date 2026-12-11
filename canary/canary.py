@@ -714,7 +714,21 @@ SAVED_QUERIES = [
     }
 ]
 
-def _pg_connect(read_only: bool = False, role: str = None):
+def is_frugal_lakehouse_mode() -> bool:
+    """Return True when direct runtime Aurora/Postgres connections must be suppressed."""
+    if os.getenv("MAX_DB_CONNECTIONS") == "0":
+        return True
+    if os.getenv("FRUGAL_LAKEHOUSE_MODE", "0").lower() in ("1", "true", "yes"):
+        return True
+    return False
+
+
+def _pg_connect(read_only: bool = False, role: str = None, allow_daily_batch: bool = False):
+    if is_frugal_lakehouse_mode() and not allow_daily_batch:
+        raise RuntimeError(
+            "Direct Aurora/Postgres connections are disabled in Frugal Lakehouse Mode "
+            "(rely on S3 Lakehouse & the once-daily 06:15 UTC batch sync)"
+        )
     target_user = role or POSTGRES_USER
     app_name = os.getenv("APPLICATION_NAME", "observability-canary")
     options = f"-c statement_timeout=5000 -c application_name={app_name}"
@@ -758,7 +772,7 @@ def _pg_connect(read_only: bool = False, role: str = None):
 
 def ensure_sql_editor_schema() -> None:
     """Create the editor's saved-query and audit tables, provision IAM roles, then seed curated reads."""
-    if not psycopg2:
+    if not psycopg2 or is_frugal_lakehouse_mode():
         return
     conn = _pg_connect()
     conn.autocommit = True
@@ -1100,7 +1114,57 @@ def ensure_sql_editor_schema() -> None:
         conn.close()
 
 
+def _ensure_sqlite_saved_queries_table(con: sqlite3.Connection) -> None:
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sql_saved_queries (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT '🔍 Application & Audit Queries',
+            description TEXT NOT NULL DEFAULT '',
+            sql TEXT NOT NULL,
+            created_by TEXT NOT NULL DEFAULT 'demouser',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+    )
+
+
 def list_saved_queries() -> list[dict]:
+    if is_frugal_lakehouse_mode() or not psycopg2:
+        items = {
+            q["id"]: {
+                "id": q["id"],
+                "name": q["name"],
+                "category": q.get("category", "🔍 Application & Audit Queries"),
+                "description": q["description"],
+                "sql": q["sql"],
+                "created_by": CANARY_DEMO_USER,
+            }
+            for q in SAVED_QUERIES
+        }
+        try:
+            con = sqlite3.connect(CANARY_AUTH_DB, timeout=5)
+            _ensure_sqlite_saved_queries_table(con)
+            cur = con.cursor()
+            cur.execute(
+                "SELECT id, name, category, description, sql, created_by FROM sql_saved_queries"
+            )
+            for row in cur.fetchall():
+                items[row[0]] = {
+                    "id": row[0],
+                    "name": row[1],
+                    "category": row[2] or "🔍 Application & Audit Queries",
+                    "description": row[3],
+                    "sql": row[4],
+                    "created_by": row[5],
+                }
+            con.close()
+        except Exception as exc:
+            logger.debug("SQLite list_saved_queries notice: %s", exc)
+        return sorted(items.values(), key=lambda r: (r["category"], r["name"]))
+
     ensure_sql_editor_schema()
     conn = _pg_connect(read_only=True)
     try:
@@ -1118,8 +1182,22 @@ def list_saved_queries() -> list[dict]:
 
 def save_saved_query(name: str, sql: str, description: str, username: str) -> dict:
     guard_readonly_sql(sql)
-    ensure_sql_editor_schema()
     query_id = "user-" + secrets.token_hex(4)
+    if is_frugal_lakehouse_mode() or not psycopg2:
+        con = sqlite3.connect(CANARY_AUTH_DB, timeout=5)
+        with con:
+            _ensure_sqlite_saved_queries_table(con)
+            con.execute(
+                """
+                INSERT INTO sql_saved_queries (id, name, description, sql, created_by)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (query_id, name[:80], (description or "")[:240], sql[:4000], username or CANARY_DEMO_USER),
+            )
+        con.close()
+        return {"id": query_id, "name": name[:80], "description": description or "", "sql": sql[:4000]}
+
+    ensure_sql_editor_schema()
     conn = _pg_connect()
     conn.autocommit = True
     try:
@@ -1137,7 +1215,7 @@ def save_saved_query(name: str, sql: str, description: str, username: str) -> di
 
 
 def _record_sql_audit(username, query_text, status, error_message, row_count, elapsed_ms, client_addr) -> None:
-    if not psycopg2:
+    if not psycopg2 or is_frugal_lakehouse_mode():
         return
     try:
         conn = _pg_connect()
@@ -1178,7 +1256,7 @@ def log_dashboard_error(component: str, error_type: str, message: str, details: 
         "user_agent": (user_agent or "")[:255]
     }
     DASHBOARD_ERROR_RING.appendleft(entry)
-    if psycopg2:
+    if psycopg2 and not is_frugal_lakehouse_mode():
         try:
             conn = _pg_connect()
             conn.autocommit = True
@@ -1195,7 +1273,7 @@ def log_dashboard_error(component: str, error_type: str, message: str, details: 
 
 def snapshot_query_activity_and_prune() -> None:
     """Capture in-flight queries from pg_stat_activity and prune records older than 3 hours."""
-    if not psycopg2 or "pytest" in sys.modules or os.getenv("PYTEST_CURRENT_TEST"):
+    if not psycopg2 or is_frugal_lakehouse_mode() or "pytest" in sys.modules or os.getenv("PYTEST_CURRENT_TEST"):
         return
     try:
         conn = _pg_connect()
@@ -1703,6 +1781,17 @@ def _capture_plan(cur, sql: str) -> dict:
 
 def execute_sql_query(query_str: str, max_rows: int = 100, username: str = "", client_addr: str = "", role: str = None) -> dict:
     """Run one read-only SELECT against the application tables and audit the attempt."""
+    if is_frugal_lakehouse_mode():
+        return {
+            "status": "error",
+            "frugal_skipped": True,
+            "error": (
+                "Direct Aurora SQL queries are disabled in Frugal Lakehouse Mode to preserve "
+                "0.000 ACU auto-pause (once-daily 06:15 UTC batch sync only). "
+                "Use the DuckDB S3 Telemetry Lake Query Editor instead."
+            ),
+            "query": query_str,
+        }
     if not psycopg2:
         return {
             "status": "error",
@@ -11408,7 +11497,7 @@ def init_auth_store() -> None:
 def get_user(username: str) -> dict | None:
     """Retrieves user record by username from PostgreSQL or SQLite fallback."""
     init_auth_store()
-    if psycopg2:
+    if psycopg2 and not is_frugal_lakehouse_mode():
         try:
             conn = _pg_connect(user="observability_reader")
             with conn:
@@ -11458,7 +11547,7 @@ def list_users() -> list[dict]:
     """Lists registered users and their metadata."""
     init_auth_store()
     users = []
-    if psycopg2:
+    if psycopg2 and not is_frugal_lakehouse_mode():
         try:
             conn = _pg_connect(user="observability_reader")
             with conn:
@@ -11522,7 +11611,7 @@ def save_user(username: str, password: str, is_demo: bool = False, is_active: bo
         logger.debug("Failed saving user to SQLite: %s", exc)
 
     # 2. Save to PostgreSQL
-    if psycopg2:
+    if psycopg2 and not is_frugal_lakehouse_mode():
         try:
             conn = _pg_connect(user="observability_admin")
             with conn:
@@ -11569,7 +11658,7 @@ def disable_demo_user() -> bool:
         con.close()
     except Exception:
         pass
-    if psycopg2:
+    if psycopg2 and not is_frugal_lakehouse_mode():
         try:
             conn = _pg_connect(user="observability_admin")
             with conn:
@@ -11613,7 +11702,7 @@ def issue_session(username: str) -> str:
     except Exception as exc:
         logger.debug("Failed saving session to SQLite: %s", exc)
 
-    if psycopg2:
+    if psycopg2 and not is_frugal_lakehouse_mode():
         try:
             conn = _pg_connect(user="observability_admin")
             with conn:
@@ -11649,7 +11738,7 @@ def session_user(token: str) -> str | None:
                 return None
 
     # 2. Check PostgreSQL (survives restarts)
-    if psycopg2:
+    if psycopg2 and not is_frugal_lakehouse_mode():
         try:
             conn = _pg_connect(user="observability_reader")
             with conn:
@@ -11727,7 +11816,7 @@ def drop_session(token: str) -> None:
     except Exception:
         pass
 
-    if psycopg2:
+    if psycopg2 and not is_frugal_lakehouse_mode():
         try:
             conn = _pg_connect(user="observability_admin")
             with conn:
@@ -12098,9 +12187,10 @@ def start_dashboard_server(port: int) -> ThreadingHTTPServer:
                 self.wfile.write(data)
 
             elif path in ("/api/aws/quotas", "/api/aws/quotas/list"):
-                quotas = get_latest_service_quotas(_pg_connect)
+                pg_getter = None if is_frugal_lakehouse_mode() else _pg_connect
+                quotas = get_latest_service_quotas(pg_getter)
                 sched = get_aws_quotas_scheduler_status()
-                snapshots_log = get_recent_snapshots_log(_pg_connect, limit=10)
+                snapshots_log = get_recent_snapshots_log(pg_getter, limit=10)
                 total_q = len(quotas)
                 warn_q = sum(1 for q in quotas if q.get("status") == "WARNING")
                 crit_q = sum(1 for q in quotas if q.get("status") == "CRITICAL")
@@ -12126,7 +12216,8 @@ def start_dashboard_server(port: int) -> ThreadingHTTPServer:
                 self.wfile.write(data)
 
             elif path in ("/api/aws/quotas/snapshots", "/api/aws/quotas/snapshots/list"):
-                snapshots_log = get_recent_snapshots_log(_pg_connect, limit=50)
+                pg_getter = None if is_frugal_lakehouse_mode() else _pg_connect
+                snapshots_log = get_recent_snapshots_log(pg_getter, limit=50)
                 data = json.dumps({
                     "status": "success",
                     "total_snapshots": len(snapshots_log),
@@ -12316,7 +12407,10 @@ def start_dashboard_server(port: int) -> ThreadingHTTPServer:
                 return
             if path == "/api/audit/sync-postgres":
                 try:
-                    from canary.audit_ingest import sync_audit_lake_to_postgres
+                    try:
+                        from canary.audit_ingest import sync_audit_lake_to_postgres
+                    except ImportError:
+                        from audit_ingest import sync_audit_lake_to_postgres
                     res = sync_audit_lake_to_postgres()
                     status_code = 200 if res.get("status") in ("success", "skipped") else 500
                     self._send_bytes(status_code, json.dumps(res).encode("utf-8"), "application/json")
@@ -12574,7 +12668,8 @@ def start_dashboard_server(port: int) -> ThreadingHTTPServer:
 
             elif path in ("/api/rds/fingerprint", "/api/rds/fingerprints/run"):
                 try:
-                    fingerprints = trigger_fingerprint_analysis_now(_pg_connect)
+                    pg_getter = None if is_frugal_lakehouse_mode() else _pg_connect
+                    fingerprints = trigger_fingerprint_analysis_now(pg_getter)
                     sched = get_fingerprint_scheduler_status()
                     payload = json.dumps({
                         "status": "success",
@@ -12590,7 +12685,8 @@ def start_dashboard_server(port: int) -> ThreadingHTTPServer:
 
             elif path in ("/api/aws/quotas/snapshot", "/api/aws/quotas/snapshot/run"):
                 try:
-                    snap_res = trigger_aws_quotas_snapshot_now(_pg_connect)
+                    pg_getter = None if is_frugal_lakehouse_mode() else _pg_connect
+                    snap_res = trigger_aws_quotas_snapshot_now(pg_getter)
                     sched = get_aws_quotas_scheduler_status()
                     payload = json.dumps({
                         "status": "success",
@@ -12615,7 +12711,8 @@ def start_dashboard_server(port: int) -> ThreadingHTTPServer:
                             body = {}
                     mult = float(body.get("multiplier", 2.0))
                     max_util = float(body.get("max_utilization_pct", 70.0))
-                    adjusted = adjust_service_quotas_configuration(_pg_connect, multiplier=mult, max_utilization_pct=max_util)
+                    pg_getter = None if is_frugal_lakehouse_mode() else _pg_connect
+                    adjusted = adjust_service_quotas_configuration(pg_getter, multiplier=mult, max_utilization_pct=max_util)
                     sched = get_aws_quotas_scheduler_status()
                     payload = json.dumps({
                         "status": "success",
@@ -12652,12 +12749,13 @@ def start_dashboard_server(port: int) -> ThreadingHTTPServer:
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
     logger.info("Canary dashboard listening at http://0.0.0.0:%d/", port)
+    pg_getter = None if is_frugal_lakehouse_mode() else _pg_connect
     try:
-        start_fingerprint_scheduler(_pg_connect, interval_seconds=1800)
+        start_fingerprint_scheduler(pg_getter, interval_seconds=1800)
     except Exception as sched_err:
         logger.debug("Failed starting AST fingerprint background scheduler: %s", sched_err)
     try:
-        start_aws_quotas_scheduler(_pg_connect, interval_seconds=43200)
+        start_aws_quotas_scheduler(pg_getter, interval_seconds=43200)
     except Exception as q_sched_err:
         logger.debug("Failed starting AWS quotas twice-daily scheduler: %s", q_sched_err)
     return server

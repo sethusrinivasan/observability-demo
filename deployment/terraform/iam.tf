@@ -137,10 +137,7 @@ resource "aws_iam_role_policy_attachment" "canary_rds_attach" {
   policy_arn = aws_iam_policy.rds_iam_auth.arn
 }
 
-resource "aws_iam_role_policy_attachment" "microservice_rds_attach" {
-  role       = aws_iam_role.microservice_role.name
-  policy_arn = aws_iam_policy.rds_iam_auth.arn
-}
+# Microservices use OTLP -> S3 Telemetry Lake with MAX_DB_CONNECTIONS=0 and never connect to Aurora.
 
 # 5. AWS Service Quotas & Resource Metrics Policy for Canary Dashboard
 resource "aws_iam_policy" "canary_service_quotas" {

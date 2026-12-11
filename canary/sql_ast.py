@@ -13,12 +13,22 @@ Supports 30-minute automated background scheduling and on-demand trigger.
 import hashlib
 import json
 import logging
+import os
 import re
 import threading
 import time
 from datetime import datetime, timezone
 
 logger = logging.getLogger("canary.sql_ast")
+
+
+def _is_frugal_mode() -> bool:
+    """Return True when runtime Postgres connections should be suppressed."""
+    if os.getenv("MAX_DB_CONNECTIONS") == "0":
+        return True
+    if os.getenv("FRUGAL_LAKEHOUSE_MODE", "0").lower() in ("1", "true", "yes"):
+        return True
+    return False
 
 # In-memory master fingerprint store
 MASTER_QUERY_FINGERPRINTS: dict[str, dict] = {}
@@ -623,9 +633,9 @@ def _fingerprint_scheduler_loop(get_conn_callable, interval_seconds: int = 1800)
     """Background daemon loop executing AST query fingerprinting every 30 minutes (1800s)."""
     logger.info("Starting AST query fingerprint scheduler daemon (interval: %ds / 30m)...", interval_seconds)
     while not _SCHEDULER_STOP_EVENT.is_set():
+        conn = None
         try:
-            conn = None
-            if callable(get_conn_callable):
+            if callable(get_conn_callable) and not _is_frugal_mode():
                 try:
                     conn = get_conn_callable()
                 except Exception as c_exc:
@@ -634,6 +644,12 @@ def _fingerprint_scheduler_loop(get_conn_callable, interval_seconds: int = 1800)
         except Exception as loop_exc:
             SCHEDULER_STATE["last_error"] = str(loop_exc)
             logger.exception("Error in AST query fingerprint background loop: %s", loop_exc)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
         # Sleep in short intervals or wake on trigger event
         t_target = time.time() + interval_seconds
@@ -667,11 +683,18 @@ def start_fingerprint_scheduler(get_conn_callable=None, interval_seconds: int = 
 def trigger_fingerprint_analysis_now(get_conn_callable=None) -> list[dict]:
     """Manually trigger AST query fingerprinting analysis immediately."""
     conn = None
-    if callable(get_conn_callable):
+    if callable(get_conn_callable) and not _is_frugal_mode():
         try:
             conn = get_conn_callable()
         except Exception as c_exc:
             logger.debug("Trigger could not obtain Postgres connection: %s", c_exc)
-    res = correlate_pg_stat_statements(conn)
+    try:
+        res = correlate_pg_stat_statements(conn)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     _SCHEDULER_TRIGGER_EVENT.set()
     return res

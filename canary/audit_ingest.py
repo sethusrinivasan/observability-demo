@@ -130,7 +130,8 @@ def _configure_duckdb_s3(con: "duckdb.DuckDBPyConnection", s3_endpoint: str, s3_
 def sync_audit_lake_to_postgres(
     parquet_path: Optional[str] = None,
     pg_conn_params: Optional[Dict[str, Any]] = None,
-    lookback_hours: int = 48
+    lookback_hours: int = 48,
+    consolidate_extras: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Vectorized extraction of audit telemetry from S3/local Parquet files,
@@ -392,6 +393,32 @@ def sync_audit_lake_to_postgres(
 
         conn.commit()
         result["status"] = "success"
+
+        # D. Consolidate daily AWS Quotas & AST Query Fingerprints into this single daily connection
+        should_consolidate = (
+            consolidate_extras
+            if consolidate_extras is not None
+            else (not os.getenv("PYTEST_CURRENT_TEST"))
+        )
+        if should_consolidate:
+            try:
+                try:
+                    from canary.aws_quotas import capture_service_quotas_snapshot
+                except ImportError:
+                    from aws_quotas import capture_service_quotas_snapshot
+                snap = capture_service_quotas_snapshot(get_conn_or_conn=conn)
+                result["quotas_synced"] = snap.get("total_quotas", 0)
+            except Exception as q_err:
+                logger.debug("Daily consolidated quotas sync skipped: %s", q_err)
+            try:
+                try:
+                    from canary.sql_ast import correlate_pg_stat_statements
+                except ImportError:
+                    from sql_ast import correlate_pg_stat_statements
+                fps = correlate_pg_stat_statements(conn)
+                result["fingerprints_synced"] = len(fps)
+            except Exception as fp_err:
+                logger.debug("Daily consolidated fingerprint sync skipped: %s", fp_err)
     except Exception as pg_err:
         conn.rollback()
         logger.error("Postgres batch ingestion failed: %s", pg_err)
