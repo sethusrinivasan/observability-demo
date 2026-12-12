@@ -273,3 +273,85 @@ resource "aws_cloudwatch_metric_alarm" "microservice_errors" {
     FunctionName = each.value.function_name
   }
 }
+
+# ---------------------------------------------------------------------------
+# 5. Daily S3 Parquet Lakehouse Compactor Lambda & SRE Golden-Signal Alarms
+# ---------------------------------------------------------------------------
+resource "aws_cloudwatch_log_group" "s3_compactor" {
+  name              = "/aws/lambda/observability-s3-compactor"
+  retention_in_days = 3
+}
+
+resource "aws_lambda_function" "s3_compactor" {
+  function_name = "observability-s3-compactor"
+  role          = aws_iam_role.canary_role.arn
+  package_type  = "Image"
+  image_uri     = "${local.service_image_urls["observability-canary"]}:latest"
+  architectures = ["arm64"]
+  memory_size   = 512
+  timeout       = 300
+
+  image_config {
+    command = ["python", "s3_compactor.py"]
+  }
+
+  environment {
+    variables = {
+      PORT                              = "8086"
+      AWS_LWA_READINESS_CHECK_PATH      = "/health"
+      AWS_LWA_INVOKE_MODE               = "buffered"
+      AWS_LWA_POOL_IDLE_TIMEOUT_SECONDS = "0"
+      ENVIRONMENT                       = var.environment
+      S3_BUCKET_NAME                    = local.bucket_name
+      S3_ENDPOINT_URL                   = "https://s3.${var.aws_region}.amazonaws.com"
+      MAX_PARQUET_FILE_SIZE_BYTES       = "10485760" # 10 MB compaction target
+      COMPACT_THRESHOLD_BYTES           = "8388608"  # Compact objects < 8 MB
+      COMPACT_MIN_AGE_SECONDS           = "600"      # Skip objects written in last 10 min
+      COMPACT_PREFIX                    = "telemetry/"
+      SRE_EMF_NAMESPACE                 = "Observability/S3Compactor"
+      OTEL_EXPORTER_OTLP_ENDPOINT       = trimsuffix(aws_lambda_function_url.collector_url.function_url, "/")
+      OTEL_EXPORTER_OTLP_PROTOCOL       = "http/protobuf"
+    }
+  }
+
+  depends_on = [aws_cloudwatch_log_group.s3_compactor]
+
+  lifecycle {
+    ignore_changes = [image_uri]
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "s3_compactor_invocation_errors" {
+  alarm_name          = "observability-s3-compactor-invocation-errors"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  metric_name         = "Errors"
+  namespace           = "AWS/Lambda"
+  period              = 300
+  statistic           = "Sum"
+  threshold           = 0
+  alarm_description   = "Google SRE Error Golden Signal: S3 compactor Lambda invocation failure"
+  treat_missing_data  = "notBreaching"
+
+  dimensions = {
+    FunctionName = aws_lambda_function.s3_compactor.function_name
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "s3_compactor_slo_errors" {
+  alarm_name          = "observability-s3-compactor-slo-errors"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  metric_name         = "CompactionErrors"
+  namespace           = "Observability/S3Compactor"
+  period              = 300
+  statistic           = "Sum"
+  threshold           = 0
+  alarm_description   = "Google SRE Error Golden Signal: S3 Parquet compaction object/row-count error"
+  treat_missing_data  = "notBreaching"
+
+  dimensions = {
+    Service     = "observability-s3-compactor"
+    Environment = var.environment
+  }
+}

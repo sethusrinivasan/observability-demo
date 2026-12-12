@@ -92,9 +92,27 @@ CREATE INDEX IF NOT EXISTS idx_audit_anomalies_time
 
 def _configure_duckdb_s3(con: "duckdb.DuckDBPyConnection", s3_endpoint: str, s3_bucket: str) -> None:
     """Configure DuckDB httpfs extension and S3 credentials."""
+    import shutil
+
+    con.execute("SET home_directory = '/tmp';")
+    os.makedirs("/tmp/.duckdb/extensions", exist_ok=True)
+    if os.path.exists("/app/duckdb_extensions"):
+        for item in os.listdir("/app/duckdb_extensions"):
+            s_item = os.path.join("/app/duckdb_extensions", item)
+            d_item = os.path.join("/tmp/.duckdb/extensions", item)
+            if not os.path.exists(d_item):
+                try:
+                    if os.path.isdir(s_item):
+                        shutil.copytree(s_item, d_item)
+                    else:
+                        shutil.copy2(s_item, d_item)
+                except Exception:
+                    pass
+
     con.execute("SET extension_directory = '/tmp/.duckdb/extensions';")
     con.execute("SET max_memory = '384MB';")
     con.execute("SET threads = 2;")
+    con.execute("SET preserve_insertion_order = false;")
 
     try:
         con.execute("LOAD httpfs;")
@@ -127,6 +145,28 @@ def _configure_duckdb_s3(con: "duckdb.DuckDBPyConnection", s3_endpoint: str, s3_
     """)
 
 
+def _resolve_s3_parquet_sources(s3_bucket: str, lookback_hours: int) -> List[str] | str:
+    """Resolve S3 Parquet globs scoped to the lookback window when possible."""
+    from datetime import timedelta
+    try:
+        import boto3
+        s3 = boto3.client("s3", region_name=os.getenv("AWS_REGION", "us-east-2"))
+        days_back = max(1, (lookback_hours + 23) // 24) + 1
+        now_dt = datetime.now(timezone.utc)
+        globs: List[str] = []
+        for d in range(days_back):
+            dt = now_dt - timedelta(days=d)
+            pfx = f"telemetry/year={dt:%Y}/month={dt:%m}/day={dt:%d}/"
+            resp = s3.list_objects_v2(Bucket=s3_bucket, Prefix=pfx, MaxKeys=1)
+            if resp.get("KeyCount", 0) > 0:
+                globs.append(f"s3://{s3_bucket}/{pfx}**/*.parquet")
+        if globs:
+            return globs
+    except Exception as e:
+        logger.debug("Scoped S3 partition discovery fallback: %s", e)
+    return f"s3://{s3_bucket}/**/*.parquet"
+
+
 def sync_audit_lake_to_postgres(
     parquet_path: Optional[str] = None,
     pg_conn_params: Optional[Dict[str, Any]] = None,
@@ -157,33 +197,57 @@ def sync_audit_lake_to_postgres(
         result["error"] = "psycopg2 is not installed"
         return result
 
-    # Resolve Parquet Source Path
+    # Resolve Parquet Source Path(s)
     s3_bucket = os.getenv("S3_BUCKET_NAME", "observability-demo-telemetry-lake-596090776030")
     s3_endpoint = os.getenv("S3_ENDPOINT_URL", "https://s3.us-east-2.amazonaws.com")
     if not parquet_path:
         if os.getenv("AWS_LAMBDA_FUNCTION_NAME") or is_aws_endpoint(s3_endpoint):
-            parquet_path = f"s3://{s3_bucket}/**/*.parquet"
+            parquet_source = _resolve_s3_parquet_sources(s3_bucket, lookback_hours)
         else:
             # Check local docker buffer first, then local S3
             local_buf = Path(os.getenv("BUFFER_DIR", "/tmp/telemetry_buffer"))
             local_files = list(local_buf.glob("**/*.parquet"))
             if local_files:
-                parquet_path = f"{local_buf}/**/*.parquet"
+                parquet_source = f"{local_buf}/**/*.parquet"
             else:
-                parquet_path = f"s3://{s3_bucket}/**/*.parquet"
+                parquet_source = f"s3://{s3_bucket}/**/*.parquet"
+    else:
+        parquet_source = parquet_path
+
+    is_s3_source = (
+        isinstance(parquet_source, list)
+        or (isinstance(parquet_source, str) and parquet_source.startswith("s3://"))
+    )
+    if isinstance(parquet_source, list):
+        read_parquet_expr = "read_parquet([" + ", ".join(f"'{p}'" for p in parquet_source) + "])"
+    else:
+        read_parquet_expr = f"read_parquet('{parquet_source}')"
 
     # 1. Connect DuckDB & Load Extensions
     con = duckdb.connect(":memory:")
     try:
-        if parquet_path.startswith("s3://"):
+        if is_s3_source:
             _configure_duckdb_s3(con, s3_endpoint, s3_bucket)
 
-        # Verify Parquet Data Availability
+        # Materialize recent lookback rows ONCE in memory so S3 is scanned only 1x instead of 4x
         try:
-            cnt_check = con.execute(f"SELECT count(*) FROM read_parquet('{parquet_path}');").fetchone()[0]
+            con.execute(f"""
+                CREATE TEMP TABLE _audit_src AS
+                SELECT
+                    TRY_CAST(timestamp_iso AS TIMESTAMP) AS ts,
+                    timestamp_ns,
+                    telemetry_type,
+                    service_name,
+                    event_name,
+                    attributes,
+                    raw_payload
+                FROM {read_parquet_expr}
+                WHERE TRY_CAST(timestamp_iso AS TIMESTAMP) >= current_timestamp - INTERVAL {lookback_hours} HOUR;
+            """)
+            cnt_check = con.execute("SELECT count(*) FROM _audit_src;").fetchone()[0]
             if cnt_check == 0:
                 result["status"] = "skipped"
-                result["message"] = "No parquet records found to summarize."
+                result["message"] = "No parquet records found in lookback window to summarize."
                 result["elapsed_ms"] = round((time.time() - t_start) * 1000, 2)
                 return result
         except Exception as scan_err:
@@ -194,10 +258,10 @@ def sync_audit_lake_to_postgres(
             return result
 
         # 2. Extract Hourly Summaries via DuckDB Vectorized Aggregation
-        hourly_sql = f"""
+        hourly_sql = """
         WITH parsed AS (
             SELECT
-                TRY_CAST(timestamp_iso AS TIMESTAMP) AS ts,
+                ts,
                 service_name,
                 COALESCE(
                     NULLIF(regexp_extract(raw_payload, '"endpoint":\\s*"([^"]+)"', 1), ''),
@@ -210,9 +274,8 @@ def sync_audit_lake_to_postgres(
                 ) AS language,
                 COALESCE(TRY_CAST(regexp_extract(raw_payload, '"status_code":\\s*([0-9]+)', 1) AS INT), 200) AS status_code,
                 COALESCE(TRY_CAST(regexp_extract(raw_payload, '"response_time_seconds":\\s*([0-9.]+)', 1) AS DOUBLE), 0.005) AS duration_sec
-            FROM read_parquet('{parquet_path}')
+            FROM _audit_src
             WHERE (telemetry_type = 'log' OR event_name ILIKE '%audit%')
-              AND TRY_CAST(timestamp_iso AS TIMESTAMP) >= current_timestamp - INTERVAL {lookback_hours} HOUR
         )
         SELECT
             date_trunc('hour', ts) AS hour_bucket,
@@ -233,10 +296,10 @@ def sync_audit_lake_to_postgres(
         hourly_rows = con.execute(hourly_sql).fetchall()
 
         # 3. Extract Deduplicated Dimensions
-        dims_sql = f"""
+        dims_sql = """
         WITH parsed AS (
             SELECT
-                TRY_CAST(timestamp_iso AS TIMESTAMP) AS ts,
+                ts,
                 service_name,
                 COALESCE(
                     NULLIF(regexp_extract(raw_payload, '"endpoint":\\s*"([^"]+)"', 1), ''),
@@ -250,8 +313,7 @@ def sync_audit_lake_to_postgres(
                     NULLIF(regexp_extract(raw_payload, '"user_agent":\\s*"([^"]+)"', 1), ''),
                     'canary/synthetic-pulse'
                 ) AS user_agent
-            FROM read_parquet('{parquet_path}')
-            WHERE TRY_CAST(timestamp_iso AS TIMESTAMP) >= current_timestamp - INTERVAL {lookback_hours} HOUR
+            FROM _audit_src
         )
         SELECT
             endpoint,
@@ -268,22 +330,21 @@ def sync_audit_lake_to_postgres(
         dim_rows = con.execute(dims_sql).fetchall()
 
         # 4. Extract Anomalies & Error Events
-        anomaly_sql = f"""
+        anomaly_sql = """
         SELECT
-            TRY_CAST(timestamp_iso AS TIMESTAMP) AS occurred_at,
+            ts AS occurred_at,
             service_name,
             COALESCE(NULLIF(regexp_extract(raw_payload, '"endpoint":\\s*"([^"]+)"', 1), ''), '/') AS endpoint,
             COALESCE(TRY_CAST(regexp_extract(raw_payload, '"status_code":\\s*([0-9]+)', 1) AS INT), 500) AS status_code,
             COALESCE(TRY_CAST(regexp_extract(raw_payload, '"response_time_seconds":\\s*([0-9.]+)', 1) AS DOUBLE), 0.5) AS duration_sec,
             attributes,
             raw_payload
-        FROM read_parquet('{parquet_path}')
+        FROM _audit_src
         WHERE (
             COALESCE(TRY_CAST(regexp_extract(raw_payload, '"status_code":\\s*([0-9]+)', 1) AS INT), 200) >= 400
             OR event_name ILIKE '%error%'
             OR event_name ILIKE '%fault%'
         )
-        AND TRY_CAST(timestamp_iso AS TIMESTAMP) >= current_timestamp - INTERVAL {lookback_hours} HOUR
         ORDER BY timestamp_ns DESC
         LIMIT 50;
         """
@@ -309,16 +370,28 @@ def sync_audit_lake_to_postgres(
         except Exception as e:
             logger.debug("RDS IAM auth token generation skipped: %s", e)
 
-    conn = psycopg2.connect(
-        host=host,
-        port=port,
-        dbname=dbname,
-        user=user,
-        password=password,
-        sslmode=sslmode,
-        connect_timeout=5,
-        application_name="audit-lake-summarizer"
-    )
+    conn = None
+    last_conn_err = None
+    for attempt in range(2):
+        try:
+            conn = psycopg2.connect(
+                host=host,
+                port=port,
+                dbname=dbname,
+                user=user,
+                password=password,
+                sslmode=sslmode,
+                connect_timeout=30,
+                application_name="audit-lake-summarizer"
+            )
+            break
+        except Exception as c_err:
+            last_conn_err = c_err
+            if attempt == 0 and is_aws_endpoint(host):
+                logger.info("Waiting for Aurora Serverless v2 cold-resume before retry: %s", c_err)
+                time.sleep(3)
+            else:
+                raise last_conn_err
     conn.autocommit = False
 
     try:

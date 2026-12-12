@@ -214,3 +214,22 @@ def test_aws_bootstrap_script_and_fast_fail_prechecks():
     assert "SKIPPED and preserved" in workflow_content
 
 
+def test_eventbridge_lwa_v2_payloads():
+    """Verify EventBridge targets emit API Gateway v2 payloads required by Lambda Web Adapter."""
+    eb_tf = (TF_DIR / "eventbridge.tf").read_text()
+    assert re.search(r'version\s*=\s*"2\.0"', eb_tf)
+    assert "rawPath" in eb_tf
+    assert "requestContext" in eb_tf
+    assert "isBase64Encoded" in eb_tf
+    assert "/flush" in eb_tf
+    assert "/api/trigger-cycle" in eb_tf
+    assert "/api/audit/sync-postgres" in eb_tf
+    assert "/compact" in eb_tf
+    assert "observability-s3-daily-compaction" in eb_tf
+
+    lambda_tf = (TF_DIR / "lambda.tf").read_text()
+    assert 'function_name = "observability-s3-compactor"' in lambda_tf
+    assert "Observability/S3Compactor" in lambda_tf
+    assert "CompactionErrors" in lambda_tf
+
+

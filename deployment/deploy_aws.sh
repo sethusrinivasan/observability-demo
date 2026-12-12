@@ -241,6 +241,7 @@ cmd_deploy() {
     "observability-php-app:observability-php-app"
     "observability-swift-app:observability-swift-app"
     "observability-canary:observability-canary-dashboard"
+    "observability-canary:observability-s3-compactor"
     "custom-telemetry-receiver:observability-telemetry-collector"
   )
 

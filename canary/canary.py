@@ -12659,6 +12659,22 @@ def start_dashboard_server(port: int) -> ThreadingHTTPServer:
                 self._send_bytes(200, json.dumps(res).encode("utf-8"), "application/json")
                 return
 
+            elif path == "/api/s3/compact":
+                try:
+                    try:
+                        from canary.s3_compactor import compact_s3_parquet_lake
+                    except ImportError:
+                        from s3_compactor import compact_s3_parquet_lake
+                    bkt = body.get("bucket") if isinstance(body, dict) else None
+                    pfx = body.get("prefix", "telemetry/") if isinstance(body, dict) else "telemetry/"
+                    dry = bool(body.get("dry_run", False)) if isinstance(body, dict) else False
+                    res = compact_s3_parquet_lake(bucket=bkt, prefix=pfx, dry_run=dry)
+                    code = 200 if res.get("status") in ("success", "partial_success") else 500
+                    self._send_bytes(code, json.dumps(res).encode("utf-8"), "application/json")
+                except Exception as exc:
+                    self._send_bytes(500, json.dumps({"status": "error", "error": str(exc)}).encode("utf-8"), "application/json")
+                return
+
             elif path == "/api/duckdb/query":
                 sql = body.get("query", "") if isinstance(body, dict) else ""
                 limit = int(body.get("max_rows", 500)) if isinstance(body, dict) else 500
